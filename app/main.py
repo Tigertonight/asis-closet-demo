@@ -12,6 +12,7 @@ from urllib.parse import unquote, urlparse
 
 import httpx
 from dotenv import load_dotenv
+from pydantic import BaseModel, Field
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response, StreamingResponse
@@ -25,7 +26,9 @@ from app.model_assets import ModelStaticFiles
 from app.photo_work import photo_admission, run_photo_work
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from app.wechat_phone import exchange_phone
 from app.auth import (
+    login_with_wechat_phone,
     current_token_from_request,
     get_current_user,
     get_optional_user,
@@ -475,6 +478,32 @@ async def auth_phone_verify(request: Request) -> dict[str, Any]:
     return verify_phone_login(str(payload.get("phone") or ""), str(payload.get("code") or ""))
 
 
+class WechatPhoneGrant(BaseModel):
+    code: str = Field(min_length=1, max_length=512)
+    appid: str = Field(min_length=1, max_length=64)
+    device_id: str | None = Field(default=None, min_length=8, max_length=128, pattern=r"^[A-Za-z0-9_-]+$")
+
+
+@app.post("/auth/wechat/phone")
+async def auth_wechat_phone(request: Request, grant: WechatPhoneGrant) -> dict[str, Any]:
+    phone = await run_in_threadpool(exchange_phone, grant.code, grant.appid)
+    return login_with_wechat_phone(phone, client_ip_from_request(request), grant.device_id)
+
+
+@app.post("/auth/wechat/bind-phone")
+async def auth_wechat_bind_phone(
+    request: Request, grant: WechatPhoneGrant, current_user: dict[str, Any] = Depends(get_current_user)
+) -> dict[str, Any]:
+    phone = await run_in_threadpool(exchange_phone, grant.code, grant.appid)
+    # The session may have been revoked while waiting for WeChat.
+    token = current_token_from_request(request)
+    if not token or resolve_token(token)["user_id"] != current_user["user_id"]:
+        raise HTTPException(401, "请重新登录后绑定手机号")
+    return bind_phone_to_current_user(
+        current_user, phone, client_ip_from_request(request), grant.device_id, wechat_verified=True
+    )
+
+
 @app.post("/auth/phone/direct")
 async def auth_phone_direct(request: Request) -> dict[str, Any]:
     payload = await request.json()
@@ -779,6 +808,7 @@ async def closet_import_link(url: str = Form(...), current_user: dict[str, Any] 
         return await import_closet_link(url)
 
 
+@app.get("/selfit/try-on/preferences")
 @app.get("/closet/preferences")
 def closet_preferences(current_user: dict[str, Any] = Depends(get_current_user)) -> dict[str, Any]:
     with user_storage(current_user["user_id"]):
@@ -1003,16 +1033,22 @@ async def closet_outfit_analyze_selection(request: Request, current_user: dict[s
         return await run_photo_work(analyze_outfit_selection, await request.json())
 
 
+@app.get("/selfit/try-on/outfits/{outfit_id}")
 @app.get("/closet/outfits/{outfit_id}")
 def closet_outfit(outfit_id: str, current_user: dict[str, Any] = Depends(get_current_user)) -> dict[str, Any]:
     with user_storage(current_user["user_id"]):
         return get_outfit(outfit_id)
 
 
+@app.post("/closet/outfits/{outfit_id}/update")
 @app.patch("/closet/outfits/{outfit_id}")
-async def closet_outfit_update(outfit_id: str, request: Request, current_user: dict[str, Any] = Depends(get_current_user)) -> dict[str, Any]:
+async def closet_outfit_update(
+    outfit_id: str, payload: dict[str, Any], current_user: dict[str, Any] = Depends(get_current_user)
+) -> dict[str, Any]:
+    if "favorite" in payload and not isinstance(payload["favorite"], bool):
+        raise HTTPException(422, "收藏状态必须是布尔值")
     with user_storage(current_user["user_id"]):
-        return update_outfit(outfit_id, await request.json())
+        return update_outfit(outfit_id, payload)
 
 
 @app.delete("/closet/outfits/{outfit_id}")

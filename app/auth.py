@@ -243,7 +243,7 @@ def _issue_session(
 ) -> str:
     # 正式登录（手机号/邀请码/验证码）统一 30 天滑动过期：用户要求「一个月不用登录」，
     # 活跃期间滑动续期不掉线。游客（无交互身份）与 admin 保持 24 小时短会话。
-    persistent = provider in {"invite", "phone_direct", "phone_code"} and provider != "admin"
+    persistent = provider in {"invite", "phone_direct", "phone_code", "wechat_phone"}
     ttl_hours = INVITE_SESSION_TTL_HOURS if persistent else TOKEN_TTL_HOURS
     token = secrets.token_urlsafe(32)
     session = {
@@ -372,6 +372,14 @@ def verify_phone_direct_login(phone: str, client_ip: str, device_id: str | None 
 
     if not _phone_direct_enabled():
         raise HTTPException(status_code=503, detail="手机号直接登录未开启，请使用验证码登录")
+    return _login_with_phone(phone, client_ip, device_id, "phone_direct")
+
+
+def login_with_wechat_phone(phone: str, client_ip: str, device_id: str | None = None) -> dict[str, Any]:
+    return _login_with_phone(phone, client_ip, device_id, "wechat_phone")
+
+
+def _login_with_phone(phone: str, client_ip: str, device_id: str | None, provider: str) -> dict[str, Any]:
     phone_e164 = _normalize_phone(phone)
     now = datetime.now(timezone.utc)
     data = _load_store()
@@ -396,7 +404,7 @@ def verify_phone_direct_login(phone: str, client_ip: str, device_id: str | None 
                 "user_id": user_id,
                 "phone_e164": phone_e164,
                 "status": "active",
-                "auth_provider": "phone_direct",
+                "auth_provider": provider,
                 "source_ip": client_ip,
                 "gender": DEFAULT_USER_GENDER,
                 "created_at": now.isoformat(),
@@ -404,9 +412,17 @@ def verify_phone_direct_login(phone: str, client_ip: str, device_id: str | None 
             }
             data["users"].append(user)
         else:
+            if user.get("status") != "active" or user.get("phone_e164") not in (phone_e164, None):
+                raise HTTPException(status_code=409, detail="账号状态已变化，请联系 Selfit")
             user["phone_e164"] = phone_e164
-            user["status"] = "active"
 
+    if provider == "wechat_phone":
+        if not user.get("wechat_phone_verified"):
+            _revoke_user_sessions(data, user["user_id"])
+            user.pop("device_id", None)
+        user["wechat_phone_verified"] = True
+    elif user.get("wechat_phone_verified"):
+        raise HTTPException(403, "请使用微信授权手机号登录")
     user["last_login_at"] = now.isoformat()
     if not user.get("source_ip"):
         user["source_ip"] = client_ip
@@ -416,7 +432,7 @@ def verify_phone_direct_login(phone: str, client_ip: str, device_id: str | None 
         user["device_id"] = normalized_device
 
     hydrate_user_from_demo_data(str(user["user_id"]))
-    token = _issue_session(data, user, now, "phone_direct", client_ip)
+    token = _issue_session(data, user, now, provider, client_ip)
     _write_store(data)
     return {
         "status": "ok",
@@ -451,7 +467,8 @@ def resume_phone_session(device_id: str, client_ip: str | None) -> dict[str, Any
         raise HTTPException(status_code=404, detail="此设备没有可恢复的登录")
     user["last_login_at"] = now.isoformat()
     hydrate_user_from_demo_data(str(user["user_id"]))
-    token = _issue_session(data, user, now, "phone_direct", client_ip)
+    provider = "wechat_phone" if user.get("wechat_phone_verified") else "phone_direct"
+    token = _issue_session(data, user, now, provider, client_ip)
     _write_store(data)
     return {
         "status": "ok",
@@ -481,6 +498,7 @@ def bind_phone_to_current_user(
     phone: str,
     client_ip: str,
     device_id: str | None = None,
+    *, wechat_verified: bool = False,
 ) -> dict[str, Any]:
     """给当前登录账号绑定手机号（内测数据找回的唯一路径）。
 
@@ -495,6 +513,10 @@ def bind_phone_to_current_user(
     if current is None:
         raise HTTPException(status_code=401, detail="请先登录")
 
+    if current.get("wechat_phone_verified") and not wechat_verified:
+        raise HTTPException(403, "请使用微信授权绑定手机号")
+    if wechat_verified and current.get("phone_e164") not in (None, phone_e164):
+        raise HTTPException(409, "当前账号已有其他手机号，请退出后使用微信手机号登录")
     merged = False
     if current.get("phone_e164") != phone_e164:
         other = next(
@@ -506,6 +528,8 @@ def bind_phone_to_current_user(
             None,
         )
         if other is not None:
+            if other.get("wechat_phone_verified") and not wechat_verified:
+                raise HTTPException(403, "请使用微信授权绑定手机号")
             from app.storage import merge_user_data
 
             merge_user_data(str(other["user_id"]), str(current["user_id"]))
@@ -520,11 +544,19 @@ def bind_phone_to_current_user(
             merged = True
         current["phone_e164"] = phone_e164
 
+    if wechat_verified:
+        current["wechat_phone_verified"] = True
+        current.pop("device_id", None)
+        _revoke_user_sessions(data, str(current["user_id"]))
     if device_id and not current.get("device_id"):
         current["device_id"] = _normalize_device_id(device_id)
     current["last_login_at"] = now.isoformat()
+    result = {"status": "ok", "merged": merged, "user": _public_user(current)}
+    if wechat_verified:
+        result["access_token"] = _issue_session(data, current, now, "wechat_phone", client_ip)
+        result["token_type"] = "bearer"
     _write_store(data)
-    return {"status": "ok", "merged": merged, "user": _public_user(current)}
+    return result
 
 
 def upgrade_with_invite(
@@ -669,6 +701,8 @@ def verify_phone_login(phone: str, code: str) -> dict[str, Any]:
     submitted_code = str(code or "").strip()
     now = datetime.now(timezone.utc)
     data = _load_store()
+    if any(user.get("wechat_phone_verified") and user.get("phone_e164") == phone_e164 for user in data["users"]):
+        raise HTTPException(403, "请使用微信授权手机号登录")
     candidates = [
         item
         for item in data["phone_login_codes"]
